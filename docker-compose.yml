@@ -1,0 +1,25 @@
+services:
+  udp-probe:
+    build: .
+    image: udp-probe:local
+    ports:
+      - "8080:8080"
+    # Receiving on the container's loopback; no extra host networking needed.
+    #
+    # net.core.rmem_max is GLOBAL, not per-net-namespace (netns_core_table in
+    # net/core/sysctl_net_core.c only exposes somaxconn/optmem_max/...). So
+    # setting it here changes the host-wide ceiling for as long as this
+    # container runs -- it is intentionally NOT raised here.
+    #
+    # The app instead uses SO_RCVBUFFORCE (CAP_NET_ADMIN, granted below),
+    # which bypasses rmem_max only for its own sockets. This keeps the two
+    # tiers genuinely different without touching host sysctls.
+    cap_add:
+      - NET_ADMIN
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped

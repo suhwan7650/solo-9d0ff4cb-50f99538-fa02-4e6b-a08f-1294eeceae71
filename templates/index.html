@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>UDP 接收缓冲实测</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --line: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --ok: #34d399; --bad: #f87171; --warn: #fbbf24;
+    --accent: #38bdf8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.55 system-ui, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 24px 18px 64px; }
+  h1 { font-size: 24px; margin: 0 0 6px; }
+  h2 { font-size: 17px; margin: 26px 0 10px; }
+  .sub { color: var(--muted); margin: 0 0 18px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  form { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px 18px; }
+  label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--muted); }
+  label input { background: #0b1220; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; font-size: 15px; }
+  label input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+  .hint { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
+  .actions { grid-column: 1 / -1; display: flex; align-items: center; gap: 14px; }
+  button { background: var(--accent); color: #062033; font-weight: 700; border: 0; border-radius: 9px; padding: 10px 22px; font-size: 15px; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: wait; }
+  #status { color: var(--muted); font-size: 13px; }
+  #error { color: var(--bad); white-space: pre-wrap; margin-top: 12px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  thead th { background: #172033; color: var(--muted); font-weight: 600; }
+  tbody tr:nth-child(even) { background: #1a253a; }
+  .verdict { border-radius: 10px; padding: 14px 16px; margin-top: 14px; border: 1px solid; }
+  .verdict.pass { background: #052e22; border-color: var(--ok); }
+  .verdict.fail { background: #2a1215; border-color: var(--bad); }
+  .verdict .big { font-size: 17px; font-weight: 700; margin-bottom: 4px; }
+  .cond { display: flex; gap: 10px; padding: 9px 0; border-bottom: 1px dashed var(--line); }
+  .cond:last-child { border-bottom: 0; }
+  .tag { flex: 0 0 auto; align-self: flex-start; border-radius: 6px; padding: 1px 8px; font-size: 12px; font-weight: 700; }
+  .tag.ok { background: #064e3b; color: var(--ok); }
+  .tag.bad { background: #450a0a; color: var(--bad); }
+  .cond .txt strong { display: block; margin-bottom: 2px; }
+  .cond .txt span { color: var(--muted); font-size: 13px; }
+  .cond .txt .fix { color: var(--warn); font-size: 13px; display: block; margin-top: 4px; }
+  .warnings { margin: 12px 0 0; padding-left: 18px; color: var(--warn); }
+  .meta { color: var(--muted); font-size: 13px; margin-top: 10px; }
+  .k { color: var(--muted); }
+  .good { color: var(--ok); } .evil { color: var(--bad); } .zero { color: var(--warn); }
+  @media (max-width: 640px) { th, td { padding: 6px; font-size: 13px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>UDP 遥测丢包：接收缓冲两档实测</h1>
+  <p class="sub">
+    在 Linux 回环 127.0.0.1 上用两个独立绑定的接收套接字，各跑一批完全相同、带编号的数据包。
+    停止读取一段指定时间后把套接字排空，统计各档实际缓冲大小、实发数、实收数以及该套接字的内核丢包数。
+    只有「两档实际缓冲大小不同」且「两档内核丢包数都能解释实发与实收差额」时，才报告两档丢包差值。
+  </p>
+
+  <div class="panel">
+    <form id="run-form">
+      <label>编号包总数（1..N）
+        <input type="number" name="packet_count" min="1" max="200000" value="{{ defaults.packet_count }}" required>
+      </label>
+      <label>漏发序号（发送端故意不发）
+        <input type="text" name="skip_spec" value="{{ defaults.skip_spec }}" placeholder="例：100, 5000-5002">
+      </label>
+      <label>接收停读时长（毫秒）
+        <input type="number" name="pause_ms" min="0" max="120000" value="{{ defaults.pause_ms }}" required>
+      </label>
+      <label>每包载荷（字节，含 16 字节头）
+        <input type="number" name="payload_bytes" min="16" max="65000" value="{{ defaults.payload_bytes }}" required>
+      </label>
+      <label>小缓冲档请求 SO_RCVBUF（字节）
+        <input type="number" name="small_request" min="1024" max="67108864" value="{{ defaults.small_request }}" required>
+      </label>
+      <label>大缓冲档请求 SO_RCVBUF（字节）
+        <input type="number" name="large_request" min="1024" max="67108864" value="{{ defaults.large_request }}" required>
+      </label>
+      <div class="hint">
+        排空静默窗口 {{ defaults.drain_quiet_ms }} ms，排空超时 {{ defaults.drain_timeout_ms }} ms。
+        当前内核 net.core.rmem_max：
+        {% if rmem_max is not none %}{{ rmem_max }} 字节{% else %}不可读（容器内 /proc/sys/net/core/rmem_max 未暴露）{% endif %}。
+        容器有 CAP_NET_ADMIN 时本工具用 SO_RCVBUFFORCE 绕过该上限（仅作用于本进程的套接字）；
+        否则退回 SO_RCVBUF，请求值会被内核截断。结果一律以两档各自读回的实际 SO_RCVBUF 为准。
+      </div>
+      <div class="actions">
+        <button id="run-btn" type="submit">开始实测</button>
+        <span id="status">等待运行</span>
+      </div>
+    </form>
+    <div id="error" hidden></div>
+  </div>
+
+  <div id="output" hidden>
+    <h2>各档实测结果</h2>
+    <div class="panel">
+      <table>
+        <thead>
+          <tr>
+            <th>档位</th><th>实际接收缓冲</th><th>实发数</th><th>实收数</th>
+            <th>其中唯一序号</th><th>套接字内核丢包</th><th>实发−实收</th>
+            <th>末尾缺号</th><th>非末尾缺号</th>
+          </tr>
+        </thead>
+        <tbody id="tier-rows"></tbody>
+      </table>
+      <div class="meta" id="run-meta"></div>
+    </div>
+
+    <h2>判定条件</h2>
+    <div class="panel">
+      <div id="conditions"></div>
+      <div class="verdict" id="verdict"></div>
+      <ol class="warnings" id="warnings"></ol>
+    </div>
+
+    <h2>原始结果</h2>
+    <div class="panel"><pre id="raw" style="overflow:auto; max-height:340px; margin:0; color:var(--muted); font-size:12px;"></pre></div>
+  </div>
+</main>
+
+<script>
+const form = document.getElementById('run-form');
+const btn = document.getElementById('run-btn');
+const statusEl = document.getElementById('status');
+const errorEl = document.getElementById('error');
+const outputEl = document.getElementById('output');
+
+function num(n) { return n == null ? '—' : Number(n).toLocaleString('zh-CN'); }
+
+function bytes(n) {
+  if (n == null) return '—';
+  const kib = n / 1024;
+  return `${num(n)} B（${kib.toLocaleString('zh-CN', {maximumFractionDigits: 1})} KiB）`;
+}
+
+function cls(v) { return v > 0 ? 'good' : v < 0 ? 'evil' : 'zero'; }
+
+function render(r) {
+  const dict = {};
+  const rows = r.tiers.map(t => {
+    dict[t.label] = t;
+    const tail = num(t.missing_after_last_received);
+    const pre = num(t.missing_before_last_received);
+    const how = t.buffer_mode === 'force'
+      ? 'SO_RCVBUFFORCE'
+      : '<span class="zero">SO_RCVBUF（受 rmem_max 限制）</span>';
+    return `<tr>
+      <td>${t.label}</td>
+      <td>${bytes(t.actual_bytes)}<br><span class="k">请求 ${bytes(t.requested_bytes)} · ${how}</span></td>
+      <td>${num(t.sent)}</td>
+      <td>${num(t.received_total)}</td>
+      <td>${num(t.received_unique)}</td>
+      <td>${num(t.kernel_drops)}</td>
+      <td>${num(t.balance)}</td>
+      <td>${tail}</td>
+      <td class="${t.missing_before_last_received ? 'evil' : ''}">${pre}</td>
+    </tr>`;
+  });
+  document.getElementById('tier-rows').innerHTML = rows.join('');
+
+  document.getElementById('run-meta').textContent =
+    `运行编号 ${r.run_id} · 编号包 ${num(r.config.packet_count)} 个（发送端漏发 ${num(r.config.skipped_count)} 个）`
+    + ` · 停读 ${r.config.pause_ms} ms · 载荷 ${r.config.payload_bytes} B`
+    + ` · 小档请求 ${r.config.small_kib} KiB / 大档请求 ${r.config.large_kib} KiB`;
+
+  const conditions = document.getElementById('conditions');
+  conditions.innerHTML = r.conditions.map(c => `
+    <div class="cond">
+      <span class="tag ${c.ok ? 'ok' : 'bad'}">${c.ok ? '满足' : '不足'}</span>
+      <span class="txt">
+        <strong>${c.name}</strong>
+        <span>${c.detail}</span>
+        ${c.ok || !c.hint ? '' : `<span class="fix">建议：${c.hint}</span>`}
+      </span>
+    </div>`).join('');
+
+  const verdict = document.getElementById('verdict');
+  if (r.report_drop_delta) {
+    verdict.className = 'verdict pass';
+    verdict.innerHTML = `<div class="big">${r.conclusion}</div>
+      <div>丢包差值（${r.drop_delta_meaning}）：<strong>${num(r.drop_delta)} 包</strong></div>`;
+  } else {
+    verdict.className = 'verdict fail';
+    verdict.innerHTML = `<div class="big">不报告丢包差值</div>
+      <div>${r.verdict}</div>`;
+  }
+
+  const warnings = document.getElementById('warnings');
+  warnings.innerHTML = r.warnings.map(w => `<li>${w}</li>`).join('');
+
+  document.getElementById('raw').textContent = JSON.stringify(r, null, 2);
+  outputEl.hidden = false;
+}
+
+form.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  errorEl.hidden = true;
+  btn.disabled = true;
+  outputEl.hidden = true;
+  statusEl.textContent = '正在发送并排空，请稍候…';
+  const body = Object.fromEntries(new FormData(form).entries());
+  try {
+    const resp = await fetch('/api/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+    render(data);
+    statusEl.textContent = '完成 · ' + new Date().toLocaleTimeString('zh-CN');
+  } catch (err) {
+    errorEl.textContent = '运行失败：' + err.message;
+    errorEl.hidden = false;
+    statusEl.textContent = '失败';
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
