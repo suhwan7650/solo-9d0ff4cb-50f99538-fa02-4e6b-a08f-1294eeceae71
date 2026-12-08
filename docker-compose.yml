@@ -16,6 +16,15 @@ services:
     # tiers genuinely different without touching host sysctls.
     cap_add:
       - NET_ADMIN
+    # Process-wide ceiling on the sum of live receive-socket buffers (actual
+    # SO_RCVBUF read-back, not requested values). Several browser windows share
+    # this one budget: a tier reserves its actual size before sending and the
+    # reservation is returned only when its socket closes. Supports plain byte
+    # counts or k/m/g suffixes. Change here and recreate the container.
+    environment:
+      UDP_RCVBUF_BUDGET_BYTES: "16m"
+      # How long a round waits for quota before giving up (milliseconds).
+      UDP_RCVBUF_ACQUIRE_TIMEOUT_MS: "120000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
       interval: 10s

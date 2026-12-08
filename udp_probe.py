@@ -6,6 +6,8 @@ and from a plain Python process as well as from the web app.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import random
 import re
 import select
@@ -13,6 +15,7 @@ import socket
 import struct
 import threading
 import time
+import weakref
 from dataclasses import dataclass
 
 MAGIC = 0x55445042  # "UDPB"
@@ -22,6 +25,169 @@ MAX_PACKETS = 200_000
 # SO_RCVBUFFORCE bypasses net.core.rmem_max but needs CAP_NET_ADMIN.  Python
 # does not always export the constant (32 on Linux).
 SO_RCVBUFFORCE = getattr(socket, "SO_RCVBUFFORCE", 32)
+
+# Default total receive-buffer budget for one process instance.  Overridable
+# via the UDP_RCVBUF_BUDGET_BYTES environment variable ("16m", "8388608", ...).
+DEFAULT_BUDGET_BYTES = 16 * 1024 * 1024
+# When the budget is momentarily exhausted, wait up to this long for quota to
+# be returned by other runs before giving up on the round.
+DEFAULT_ACQUIRE_TIMEOUT_MS = 120_000
+_SIZE_SUFFIXES = {"k": 1024, "m": 1024**2, "g": 1024**3}
+
+
+class BudgetError(Exception):
+    """Base class for receive-buffer budget failures."""
+
+
+class BudgetExceeded(BudgetError):
+    """A single tier's actual buffer alone is larger than the whole budget."""
+
+
+class BudgetTimeout(BudgetError):
+    """Quota did not become available within the configured wait time."""
+
+
+def _parse_size_text(raw: str) -> int:
+    text = str(raw).strip().lower()
+    multiplier = 1
+    if text and text[-1] in _SIZE_SUFFIXES:
+        multiplier = _SIZE_SUFFIXES[text[-1]]
+        text = text[:-1].strip()
+    return int(text) * multiplier
+
+
+def default_budget_bytes() -> int:
+    raw = os.environ.get("UDP_RCVBUF_BUDGET_BYTES", "").strip()
+    if not raw:
+        return DEFAULT_BUDGET_BYTES
+    try:
+        value = _parse_size_text(raw)
+    except ValueError:
+        return DEFAULT_BUDGET_BYTES
+    return value if value > 0 else DEFAULT_BUDGET_BYTES
+
+
+def default_acquire_timeout_ms() -> int:
+    raw = os.environ.get("UDP_RCVBUF_ACQUIRE_TIMEOUT_MS", "").strip()
+    if not raw:
+        return DEFAULT_ACQUIRE_TIMEOUT_MS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_ACQUIRE_TIMEOUT_MS
+    return value if value >= 0 else DEFAULT_ACQUIRE_TIMEOUT_MS
+
+
+class BufferBudget:
+    """Process-wide accounting of bytes reserved by live receive sockets.
+
+    Reservations are made in bytes of the *actual* kernel read-back buffer
+    (``getsockopt(SO_RCVBUF)``), never of the requested value, because the
+    kernel may clamp requests.  A reservation is released only once the owning
+    socket has been closed.  All state is guarded by one lock and every state
+    change wakes waiters, so several browser windows can contend safely.
+    """
+
+    def __init__(self, total_bytes: int, acquire_timeout_ms: int = DEFAULT_ACQUIRE_TIMEOUT_MS):
+        if total_bytes <= 0:
+            raise ValueError("接收缓冲总预算必须为正数")
+        if acquire_timeout_ms < 0:
+            raise ValueError("等待额度超时不能为负")
+        self.total_bytes = total_bytes
+        self.acquire_timeout_ms = acquire_timeout_ms
+        self._used = 0
+        self._cond = threading.Condition()
+        # Each holder maps an opaque key -> (label, bytes, run_id); it doubles
+        # as the diagnostic shown on the web page.
+        self._holders: dict[int, tuple[str, int, int | None]] = {}
+        self._next_key = 1
+
+    @property
+    def used_bytes(self) -> int:
+        with self._cond:
+            return self._used
+
+    @property
+    def available_bytes(self) -> int:
+        with self._cond:
+            return self.total_bytes - self._used
+
+    def snapshot(self) -> dict:
+        with self._cond:
+            return {
+                "total_bytes": self.total_bytes,
+                "used_bytes": self._used,
+                "available_bytes": self.total_bytes - self._used,
+                "acquire_timeout_ms": self.acquire_timeout_ms,
+                "holders": [
+                    {"key": key, "label": label, "bytes": size, "run_id": run_id}
+                    for key, (label, size, run_id) in sorted(self._holders.items())
+                ],
+            }
+
+    def preflight(self, actual_bytes: int, label: str) -> None:
+        """Reject a tier before sending if it alone cannot ever fit."""
+        if actual_bytes > self.total_bytes:
+            raise BudgetExceeded(
+                f"{label}的实际接收缓冲 {actual_bytes} 字节已超过本实例总预算 "
+                f"{self.total_bytes} 字节（按 Linux 读回的实际 SO_RCVBUF 计），"
+                "发包前退回整轮；请调小该档请求值或调大总预算。"
+            )
+
+    def acquire(self, actual_bytes: int, label: str, run_id: int | None = None) -> int:
+        """Reserve ``actual_bytes``; wait while the budget is momentarily full."""
+        deadline = time.monotonic() + self.acquire_timeout_ms / 1000.0
+        with self._cond:
+            self.preflight(actual_bytes, label)
+            while self._used + actual_bytes > self.total_bytes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BudgetTimeout(
+                        f"等待接收缓冲额度超时（{self.acquire_timeout_ms} ms）："
+                        f"{label}需要 {actual_bytes} 字节，当前已占用 {self._used} / "
+                        f"{self.total_bytes} 字节。其它轮次的套接字关闭后会归还额度，请稍后重试。"
+                    )
+                self._cond.wait(timeout=remaining)
+            key = self._next_key
+            self._next_key += 1
+            self._used += actual_bytes
+            self._holders[key] = (label, actual_bytes, run_id)
+            self._cond.notify_all()
+            return key
+
+    def release(self, key: int) -> None:
+        with self._cond:
+            holder = self._holders.pop(key, None)
+            if holder is not None:
+                self._used -= holder[1]
+                self._cond.notify_all()
+
+    @contextlib.contextmanager
+    def reserve(self, actual_bytes: int, label: str, run_id: int | None = None):
+        key = self.acquire(actual_bytes, label, run_id)
+        try:
+            yield key
+        finally:
+            self.release(key)
+
+
+class RoundGate:
+    """Coordination for the two parallel tiers of one measurement round.
+
+    The namespace-wide ``Udp.RcvbufErrors`` counter cannot be attributed to a
+    single socket, so it is sampled once around the whole round and compared
+    against the *sum* of the two per-socket drop counters.
+    """
+
+    def __init__(self) -> None:
+        self.snmp_before: int | None = None
+        self.snmp_after: int | None = None
+
+    @property
+    def snmp_delta(self) -> int | None:
+        if self.snmp_before is None or self.snmp_after is None:
+            return None
+        return self.snmp_after - self.snmp_before
 
 
 @dataclass
@@ -169,27 +335,81 @@ def _set_rcvbuf(sock: socket.socket, request: int) -> tuple[int, str, str | None
     return actual, mode, note
 
 
+def _read_tier_drops(
+    recv_sock: socket.socket, port: int, stage: str = "baseline"
+) -> tuple[int | None, str | None]:
+    """Per-socket drop read kept as a separate seam so tests can patch it.
+
+    ``stage`` is "baseline" for the pre-send read and "final" for the read
+    taken after the drain, which lets failure-injection tests target a
+    deterministic point in the middle of the measurement.
+    """
+    return read_socket_drops(port)
+
+
+# Sockets already closed by this module.  socket.socket is a built-in type and
+# cannot carry arbitrary attributes, so a WeakSet tracks identity without keeping
+# dead objects alive (and without risking an FD-recycle double close).
+_CLOSED_SOCKETS: "weakref.WeakSet[socket.socket]" = weakref.WeakSet()
+_CLOSED_LOCK = threading.Lock()
+
+
+def _open_tier_socket(request: int) -> tuple[socket.socket, int, str, str | None]:
+    """Create a receive socket and read back its actual kernel buffer size.
+
+    No traffic has been sent at this point, so a round that violates the budget
+    can still be rejected cleanly before any packet leaves the sender.
+    """
+    recv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    with _CLOSED_LOCK:
+        _CLOSED_SOCKETS.discard(recv_sock)
+    actual, buffer_mode, buffer_note = _set_rcvbuf(recv_sock, request)
+    return recv_sock, actual, buffer_mode, buffer_note
+
+
+def _close_once(recv_sock: socket.socket) -> None:
+    with _CLOSED_LOCK:
+        already = recv_sock in _CLOSED_SOCKETS
+        if not already:
+            _CLOSED_SOCKETS.add(recv_sock)
+    if not already:
+        with contextlib.suppress(OSError):
+            recv_sock.close()
+
+
 def _run_tier(
     label: str,
     request: int,
     items: list[tuple[int, bytes]],
     cfg: ProbeConfig,
     run_id: int,
+    budget: BufferBudget,
+    recv_sock: socket.socket,
+    actual: int,
+    buffer_mode: str,
+    buffer_note: str | None,
+    round_gate: "RoundGate | None" = None,
 ) -> dict:
-    recv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # Reserve against the *read-back* actual size before sending anything.  If
+    # the budget is momentarily exhausted this waits for other runs to close
+    # their sockets; the reservation is released only after this socket closes.
+    holder_key = budget.acquire(actual, label, run_id)
     try:
-        actual, buffer_mode, buffer_note = _set_rcvbuf(recv_sock, request)
         recv_sock.bind((LOOPBACK, 0))
         port = recv_sock.getsockname()[1]
 
         # The socket row appears in /proc/net/udp only once the socket exists;
         # wait for it, then take the drop baseline from that real row.
         for _ in range(50):
-            if read_socket_drops(port)[0] is not None:
+            if _read_tier_drops(recv_sock, port)[0] is not None:
                 break
             time.sleep(0.002)
-        drops_before, drops_note = read_socket_drops(port)
-        snmp_before = read_udp_rcvbuf_errors()
+        drops_before, drops_note = _read_tier_drops(recv_sock, port)
+        # RcvbufErrors is namespace-wide, not per socket.  When tiers run in
+        # parallel each tier's window would cover the other tier's drops too, so
+        # the meaningful number is sampled once for the whole round (RoundGate);
+        # the per-tier field is retained as null in that case.
+        snmp_before = read_udp_rcvbuf_errors() if round_gate is None else None
 
         stats: dict = {
             "received_total": 0,
@@ -266,9 +486,8 @@ def _run_tier(
         send_done.set()
         thread.join(timeout=timeout_s + 5.0)
 
-        drops_after, _ = read_socket_drops(port)
-        snmp_after = read_udp_rcvbuf_errors()
-        recv_sock.close()
+        drops_after, _ = _read_tier_drops(recv_sock, port, stage="final")
+        snmp_after = read_udp_rcvbuf_errors() if round_gate is None else None
 
         seq_counts = stats["seq_counts"]
         unique = len(seq_counts)
@@ -289,11 +508,13 @@ def _run_tier(
         non_tail_missing = missing - suffix_missing
 
         return {
+            "status": "ok",
             "label": label,
             "requested_bytes": request,
             "actual_bytes": actual,
             "buffer_mode": buffer_mode,
             "buffer_note": buffer_note,
+            "budget_holder_key": holder_key,
             "port": port,
             "sent": sent,
             "expected": len(items),
@@ -318,10 +539,11 @@ def _run_tier(
             "drain_timed_out": stats["drain_timed_out"],
         }
     finally:
-        try:
-            recv_sock.close()
-        except OSError:
-            pass
+        # Close first, then return the quota: the reservation must outlive the
+        # socket it accounts for and never be freed while the socket still holds
+        # kernel receive memory.
+        _close_once(recv_sock)
+        budget.release(holder_key)
 
 
 def _size_condition(small: dict, large: dict, sysctl: dict) -> dict:
@@ -407,9 +629,13 @@ def _explain_condition(tier: dict, which: str) -> dict:
 
 def _warnings(tiers: list[dict]) -> list[str]:
     warnings: list[str] = []
-    if tiers[0]["sent"] != tiers[1]["sent"]:
+    ok_tiers = [t for t in tiers if t.get("status", "ok") == "ok"]
+    failed = [t for t in tiers if t.get("status", "ok") != "ok"]
+    for tier in failed:
+        warnings.append(f"{tier['label']}实测中途失败：{tier.get('error', '未知错误')}")
+    if len(ok_tiers) == 2 and ok_tiers[0]["sent"] != ok_tiers[1]["sent"]:
         warnings.append("两档实发数不同，缓冲效果对比可能失真（优先检查发送错误）。")
-    for tier in tiers:
+    for tier in ok_tiers:
         if tier.get("send_error_count"):
             warnings.append(f"{tier['label']}有 {tier['send_error_count']} 次发送失败。")
         if tier.get("duplicates"):
@@ -423,18 +649,91 @@ def _warnings(tiers: list[dict]) -> list[str]:
                 f"{tier['label']}有 {tier['missing_before_last_received']} 个缺口不在突发末尾，"
                 "说明丢弃并非集中在末尾。"
             )
-        snmp = tier.get("snmp_rcvbuf_errors_delta")
-        if snmp is not None and tier.get("kernel_drops") is not None and snmp != tier["kernel_drops"]:
-            warnings.append(
-                f"{tier['label']}命名空间 RcvbufErrors 增量 {snmp} 与套接字丢包 "
-                f"{tier['kernel_drops']} 不一致（可能存在其它 UDP 流量）。"
-            )
     return warnings
+
+
+def _round_snmp_warning(result: dict) -> str | None:
+    delta = result.get("snmp_rcvbuf_errors_round_delta")
+    if delta is None:
+        return None
+    total = result.get("socket_drops_round_sum", 0)
+    if delta != total:
+        return (
+            f"命名空间 Udp.RcvbufErrors 整轮增量 {delta} 与两档套接字丢包之和 {total} 不一致"
+            "（两档并行时这是正常的交叉核对口径；若差值很大，可能存在其它 UDP 流量）。"
+        )
+    return None
+
+
+def _failed_tier(label: str, request: int, actual: int | None, exc: BaseException) -> dict:
+    """Placeholder result for a tier whose measurement died mid-round."""
+    return {
+        "status": "failed",
+        "label": label,
+        "requested_bytes": request,
+        "actual_bytes": actual,
+        "buffer_mode": None,
+        "buffer_note": None,
+        "port": None,
+        "sent": 0,
+        "expected": None,
+        "send_error_count": 0,
+        "send_error_samples": [],
+        "received_total": 0,
+        "received_unique": 0,
+        "duplicates": 0,
+        "malformed": 0,
+        "missing_numbered": None,
+        "balance": None,
+        "kernel_drops": None,
+        "kernel_drops_note": f"该档实测失败：{exc}",
+        "snmp_rcvbuf_errors_delta": None,
+        "last_sent_seq": None,
+        "last_received_seq": None,
+        "missing_after_last_received": None,
+        "missing_before_last_received": None,
+        "pause_ms": None,
+        "drain_quiet_ms": None,
+        "send_elapsed_ms": None,
+        "drain_timed_out": False,
+        "error": f"{type(exc).__name__}: {exc}",
+    }
 
 
 def evaluate(result: dict) -> dict:
     tiers = result["tiers"]
     small, large = tiers[0], tiers[1]
+    failed = [t for t in tiers if t.get("status", "ok") != "ok"]
+
+    if failed:
+        # A failed tier never produced comparable accounting: its quota has
+        # been released and the round as a whole must not report a drop delta,
+        # while the surviving tier keeps its own per-socket numbers.
+        names = "、".join(t["label"] for t in failed)
+        details = "；".join(f"{t['label']}：{t.get('error', '未知错误')}" for t in failed)
+        conditions = [{
+            "id": "tier_failed",
+            "name": "两档均完整完成实测",
+            "ok": False,
+            "detail": f"{names}中途失败，本轮不报告丢包差值。失败信息：{details}。",
+            "hint": "失败档位占用的额度已随套接字关闭归还；修正问题后可直接重新发起实测，其它轮次不受影响。",
+        }]
+        verdict = "存在中途失败的档位，条件不足，不报告丢包差值。失败档位：" + names
+        warnings = _warnings(tiers)
+        note = _round_snmp_warning(result)
+        if note:
+            warnings.append(note)
+        return {
+            "report_drop_delta": False,
+            "drop_delta": None,
+            "drop_delta_meaning": "小缓冲档内核丢包 − 大缓冲档内核丢包（正数表示增大缓冲后少丢）",
+            "conclusion": None,
+            "verdict": verdict,
+            "conditions": conditions,
+            "failing_conditions": [names + " 实测失败"],
+            "warnings": warnings,
+        }
+
     conditions = [
         _size_condition(small, large, result["sysctl"]),
         _explain_condition(small, "small"),
@@ -462,6 +761,10 @@ def evaluate(result: dict) -> dict:
         verdict = "条件不足，不报告丢包差值。未满足：" + "；".join(failing)
         drop_delta = None
 
+    warnings = _warnings(tiers)
+    note = _round_snmp_warning(result)
+    if note:
+        warnings.append(note)
     return {
         "report_drop_delta": gate,
         "drop_delta": drop_delta,
@@ -470,12 +773,42 @@ def evaluate(result: dict) -> dict:
         "verdict": verdict,
         "conditions": conditions,
         "failing_conditions": failing,
-        "warnings": _warnings(tiers),
+        "warnings": warnings,
     }
 
 
-def run_measurement(cfg: ProbeConfig) -> dict:
+_GLOBAL_BUDGET: BufferBudget | None = None
+_GLOBAL_BUDGET_LOCK = threading.Lock()
+
+
+def get_budget() -> BufferBudget:
+    """Process-wide budget singleton, sized from UDP_RCVBUF_BUDGET_BYTES."""
+    global _GLOBAL_BUDGET
+    with _GLOBAL_BUDGET_LOCK:
+        if _GLOBAL_BUDGET is None:
+            _GLOBAL_BUDGET = BufferBudget(
+                default_budget_bytes(), default_acquire_timeout_ms()
+            )
+        return _GLOBAL_BUDGET
+
+
+def reset_budget(
+    total_bytes: int | None = None,
+    acquire_timeout_ms: int | None = None,
+) -> BufferBudget:
+    """Replace the process-wide budget (mainly for tests and reconfiguration)."""
+    global _GLOBAL_BUDGET
+    with _GLOBAL_BUDGET_LOCK:
+        _GLOBAL_BUDGET = BufferBudget(
+            default_budget_bytes() if total_bytes is None else total_bytes,
+            default_acquire_timeout_ms() if acquire_timeout_ms is None else acquire_timeout_ms,
+        )
+        return _GLOBAL_BUDGET
+
+
+def run_measurement(cfg: ProbeConfig, budget: BufferBudget | None = None) -> dict:
     cfg.validate()
+    budget = budget or get_budget()
     run_id = random.getrandbits(64)
     skipped = parse_seq_spec(cfg.skip_spec, cfg.packet_count)
     items = [
@@ -488,12 +821,118 @@ def run_measurement(cfg: ProbeConfig) -> dict:
         "rmem_default": read_sysctl("net.core.rmem_default"),
         "rmem_max_path": "/proc/sys/net/core/rmem_max",
     }
-    # The same numbered packet batch (identical payloads and skipped seqs) is
-    # offered to both independently-bound receiving sockets.
-    tiers = [
-        _run_tier("小缓冲档", cfg.small_request, items, cfg, run_id),
-        _run_tier("大缓冲档", cfg.large_request, items, cfg, run_id),
+
+    tier_specs = [
+        ("小缓冲档", cfg.small_request),
+        ("大缓冲档", cfg.large_request),
     ]
+
+    # Phase 1 — open both receive sockets and read back the *actual* kernel
+    # buffer sizes before any packet is sent.  If one tier alone exceeds the
+    # whole budget, reject the entire round up front; nothing has been reserved
+    # and no traffic has touched the wire.
+    opened: list[dict] = []
+    try:
+        for label, request in tier_specs:
+            recv_sock, actual, buffer_mode, buffer_note = _open_tier_socket(request)
+            opened.append({
+                "label": label,
+                "request": request,
+                "sock": recv_sock,
+                "actual": actual,
+                "buffer_mode": buffer_mode,
+                "buffer_note": buffer_note,
+            })
+        for spec in opened:
+            # Raises BudgetExceeded naming the offending tier and its size.
+            budget.preflight(spec["actual"], spec["label"])
+
+        # Phase 2 — run the two tiers concurrently on their own sockets.  Each
+        # tier reserves its actual size before sending and releases it only
+        # after its socket closes; when quota is temporarily short, acquire()
+        # blocks inside the tier thread until another run returns memory, so
+        # independent browser windows can measure in parallel up to the budget.
+        tiers: list[dict | None] = [None, None]
+        threads: list[threading.Thread] = []
+        gate = RoundGate()
+        start_barrier = threading.Barrier(2)
+        # A BudgetTimeout means the round never started sending; propagate it to
+        # the caller instead of dressing it up as a mid-round tier failure.
+        pending_timeout: list[BudgetTimeout] = []
+
+        def worker(index: int, spec: dict) -> None:
+            try:
+                # Both tiers reserve their quota and reach this barrier before
+                # either sends, so the round-level SNMP sample brackets the
+                # traffic of both parallel sockets.  The timeout mirrors the
+                # budget wait so a tier that cannot get quota never deadlocks
+                # the other one at the barrier.
+                try:
+                    start_barrier.wait(
+                        timeout=(budget.acquire_timeout_ms / 1000.0) + 30.0
+                    )
+                except threading.BrokenBarrierError:
+                    tiers[index] = _failed_tier(
+                        spec["label"], spec["request"], spec["actual"],
+                        BudgetTimeout("另一档未能就绪，本轮一起放弃"),
+                    )
+                    return
+                tiers[index] = _run_tier(
+                    spec["label"],
+                    spec["request"],
+                    items,
+                    cfg,
+                    run_id,
+                    budget,
+                    spec["sock"],
+                    spec["actual"],
+                    spec["buffer_mode"],
+                    spec["buffer_note"],
+                    round_gate=gate,
+                )
+            except BudgetTimeout as exc:
+                # Quota never arrived: nothing was sent on this tier.  Surface
+                # it to run_measurement so the API can answer 503 cleanly.
+                _close_once(spec["sock"])
+                pending_timeout.append(exc)
+                start_barrier.abort()
+            except Exception as exc:  # mid-round failure: mark, never kill peers
+                # _run_tier closes the socket and releases quota in its
+                # finally block; if the failure happened even earlier, close
+                # the socket here so no reservation/socket leaks.
+                _close_once(spec["sock"])
+                tiers[index] = _failed_tier(
+                    spec["label"], spec["request"], spec["actual"], exc
+                )
+                start_barrier.abort()
+
+        for index, spec in enumerate(opened):
+            thread = threading.Thread(
+                target=worker,
+                args=(index, spec),
+                name=f"udp-tier-{spec['label']}",
+                daemon=True,
+            )
+            threads.append(thread)
+            thread.start()
+        gate.snmp_before = read_udp_rcvbuf_errors()
+        for thread in threads:
+            thread.join()
+        gate.snmp_after = read_udp_rcvbuf_errors()
+        if pending_timeout:
+            # No packet was sent; tell the caller quota never freed up.
+            raise pending_timeout[0]
+    finally:
+        # Normal flow closes sockets inside _run_tier; this only reaps sockets
+        # whose tier never started (e.g. preflight rejection).  _close_once makes
+        # a duplicate close a no-op even if a worker already closed its socket.
+        for spec in opened:
+            _close_once(spec["sock"])
+
+    socket_drops_sum = sum(
+        t["kernel_drops"] for t in tiers
+        if t.get("status", "ok") == "ok" and t.get("kernel_drops") is not None
+    )
     result = {
         "run_id": run_id,
         "config": {
@@ -509,6 +948,11 @@ def run_measurement(cfg: ProbeConfig) -> dict:
         },
         "sysctl": sysctl,
         "tiers": tiers,
+        "budget": budget.snapshot(),
+        # Namespace-wide counter for the whole parallel round; per-tier fields
+        # stay null because a namespace counter cannot be split per socket.
+        "snmp_rcvbuf_errors_round_delta": gate.snmp_delta,
+        "socket_drops_round_sum": socket_drops_sum,
     }
     result.update(evaluate(result))
     return result

@@ -132,11 +132,13 @@ def test_live_probe_accounts_skips_and_tail_overflow():
         assert tier["received_total"] == tier["received_unique"]
         assert tier["missing_numbered"] == tier["balance"]
         assert tier["balance"] == tier["kernel_drops"]
-        assert tier["snmp_rcvbuf_errors_delta"] == tier["kernel_drops"]
-        # The 3 deliberately skipped numbers at 4000-4002 and 2 more at the
-        # very end are counted in missing_numbered but must not be confused
-        # with overflow: only the un-sent tail would show up as a "tail" gap.
-        assert tier["missing_after_last_received"] <= tier["sent"] - tier["received_total"]
+        # Tiers run in parallel; the namespace counter is sampled once for the
+        # whole round and must match the sum of both per-socket drop counters.
+        assert tier["snmp_rcvbuf_errors_delta"] is None
+    assert result["snmp_rcvbuf_errors_round_delta"] == result["socket_drops_round_sum"]
+    assert result["socket_drops_round_sum"] == (
+        small["kernel_drops"] + large["kernel_drops"]
+    )
     assert small["received_total"] < large["received_total"]
 
 

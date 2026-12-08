@@ -46,7 +46,14 @@ def index():
         "index.html",
         defaults=dataclasses.asdict(DEFAULTS),
         rmem_max=udp_probe.read_sysctl("net.core.rmem_max"),
+        budget=udp_probe.get_budget().snapshot(),
     )
+
+
+@app.get("/api/budget")
+def api_budget():
+    """Live receive-buffer budget: total, used/available bytes and holders."""
+    return jsonify(udp_probe.get_budget().snapshot())
 
 
 @app.post("/api/run")
@@ -55,6 +62,15 @@ def api_run():
     try:
         cfg = _config_from_request(payload)
         result = udp_probe.run_measurement(cfg)
+    except udp_probe.BudgetExceeded as exc:
+        # A single tier alone overran the budget: the whole round was rejected
+        # before sending; the message names the tier and its actual size.
+        return jsonify({"error": str(exc), "error_type": "budget_exceeded",
+                        "budget": udp_probe.get_budget().snapshot()}), 400
+    except udp_probe.BudgetTimeout as exc:
+        # Quota never freed up within the configured wait window.
+        return jsonify({"error": str(exc), "error_type": "budget_timeout",
+                        "budget": udp_probe.get_budget().snapshot()}), 503
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify(result)

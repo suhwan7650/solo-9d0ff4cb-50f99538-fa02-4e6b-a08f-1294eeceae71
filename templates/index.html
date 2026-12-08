@@ -47,6 +47,15 @@
   .meta { color: var(--muted); font-size: 13px; margin-top: 10px; }
   .k { color: var(--muted); }
   .good { color: var(--ok); } .evil { color: var(--bad); } .zero { color: var(--warn); }
+  .budget-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-top: 12px; }
+  .budget-cell { background: #0b1220; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .budget-cell .cap { color: var(--muted); font-size: 12px; }
+  .budget-cell .val { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .holders { margin-top: 12px; color: var(--muted); font-size: 13px; }
+  .holders ul { margin: 6px 0 0; padding-left: 18px; }
+  .bar { height: 8px; border-radius: 5px; background: #0b1220; border: 1px solid var(--line); margin-top: 12px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+  .badge { display: inline-block; border-radius: 6px; padding: 1px 8px; font-size: 12px; font-weight: 700; background: #450a0a; color: var(--bad); }
   @media (max-width: 640px) { th, td { padding: 6px; font-size: 13px; } }
 </style>
 </head>
@@ -58,6 +67,25 @@
     停止读取一段指定时间后把套接字排空，统计各档实际缓冲大小、实发数、实收数以及该套接字的内核丢包数。
     只有「两档实际缓冲大小不同」且「两档内核丢包数都能解释实发与实收差额」时，才报告两档丢包差值。
   </p>
+
+  <div class="panel">
+    <h2 style="margin-top:0">接收缓冲总预算（单实例，多窗口共享）</h2>
+    <p class="sub" style="margin-bottom:0">
+      每个接收套接字按 Linux 读回的实际 SO_RCVBUF 占用额度，套接字关闭后才归还；
+      额度不足时新的一轮会等待，额度够时多个窗口可并行实测。单档实际值超过总预算时，发包前整轮退回。
+    </p>
+    <div class="budget-grid">
+      <div class="budget-cell"><div class="cap">总预算</div><div class="val" id="bdg-total">—</div></div>
+      <div class="budget-cell"><div class="cap">已占用</div><div class="val" id="bdg-used">—</div></div>
+      <div class="budget-cell"><div class="cap">可用额度</div><div class="val good" id="bdg-available">—</div></div>
+      <div class="budget-cell"><div class="cap">等待额度超时</div><div class="val" id="bdg-timeout">—</div></div>
+    </div>
+    <div class="bar"><i id="bdg-bar" style="width:0%"></i></div>
+    <div class="holders">
+      <strong>当前占用者：</strong><span id="bdg-holders">读取中…</span>
+      <ul id="bdg-holder-list"></ul>
+    </div>
+  </div>
 
   <div class="panel">
     <form id="run-form">
@@ -139,10 +167,45 @@ function bytes(n) {
 
 function cls(v) { return v > 0 ? 'good' : v < 0 ? 'evil' : 'zero'; }
 
+async function refreshBudget() {
+  try {
+    const resp = await fetch('/api/budget');
+    const b = await resp.json();
+    document.getElementById('bdg-total').textContent = bytes(b.total_bytes);
+    document.getElementById('bdg-used').textContent = bytes(b.used_bytes);
+    document.getElementById('bdg-available').textContent = bytes(b.available_bytes);
+    document.getElementById('bdg-timeout').textContent = `${(b.acquire_timeout_ms / 1000).toLocaleString('zh-CN')} s`;
+    const pct = b.total_bytes ? Math.min(100, b.used_bytes / b.total_bytes * 100) : 0;
+    document.getElementById('bdg-bar').style.width = pct.toFixed(1) + '%';
+    const list = document.getElementById('bdg-holder-list');
+    const head = document.getElementById('bdg-holders');
+    if (!b.holders || b.holders.length === 0) {
+      head.textContent = '无（全部额度可用）';
+      list.innerHTML = '';
+    } else {
+      head.textContent = `${b.holders.length} 个接收套接字持有额度：`;
+      list.innerHTML = b.holders.map(h =>
+        `<li>#${h.key} ${h.label} · ${bytes(h.bytes)}${h.run_id != null ? ` · 运行 ${h.run_id}` : ''}</li>`
+      ).join('');
+    }
+  } catch (err) {
+    document.getElementById('bdg-holders').textContent = '额度接口暂不可用：' + err.message;
+  }
+}
+refreshBudget();
+setInterval(refreshBudget, 2000);
+
 function render(r) {
   const dict = {};
   const rows = r.tiers.map(t => {
     dict[t.label] = t;
+    if (t.status !== 'ok') {
+      return `<tr>
+        <td>${t.label} <span class="badge">失败</span></td>
+        <td>${bytes(t.actual_bytes)}<br><span class="k">请求 ${bytes(t.requested_bytes)}</span></td>
+        <td colspan="7" class="evil" style="text-align:left">该档中途失败，未参与丢包对比：${t.error ?? '未知错误'}</td>
+      </tr>`;
+    }
     const tail = num(t.missing_after_last_received);
     const pre = num(t.missing_before_last_received);
     const how = t.buffer_mode === 'force'
@@ -162,10 +225,15 @@ function render(r) {
   });
   document.getElementById('tier-rows').innerHTML = rows.join('');
 
+  const b = r.budget;
+  const budgetNote = b
+    ? ` · 本轮结束后预算：已占用 ${num(b.used_bytes)} / 总 ${num(b.total_bytes)} B（可用 ${num(b.available_bytes)} B）`
+    : '';
   document.getElementById('run-meta').textContent =
     `运行编号 ${r.run_id} · 编号包 ${num(r.config.packet_count)} 个（发送端漏发 ${num(r.config.skipped_count)} 个）`
     + ` · 停读 ${r.config.pause_ms} ms · 载荷 ${r.config.payload_bytes} B`
-    + ` · 小档请求 ${r.config.small_kib} KiB / 大档请求 ${r.config.large_kib} KiB`;
+    + ` · 小档请求 ${r.config.small_kib} KiB / 大档请求 ${r.config.large_kib} KiB`
+    + budgetNote;
 
   const conditions = document.getElementById('conditions');
   conditions.innerHTML = r.conditions.map(c => `
@@ -201,7 +269,7 @@ form.addEventListener('submit', async (ev) => {
   errorEl.hidden = true;
   btn.disabled = true;
   outputEl.hidden = true;
-  statusEl.textContent = '正在发送并排空，请稍候…';
+  statusEl.textContent = '正在占用额度并发送，请稍候（额度不足时会等待其它窗口归还）…';
   const body = Object.fromEntries(new FormData(form).entries());
   try {
     const resp = await fetch('/api/run', {
@@ -211,14 +279,18 @@ form.addEventListener('submit', async (ev) => {
     });
     const data = await resp.json();
     if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+    const failed = (data.tiers || []).filter(t => t.status !== 'ok');
     render(data);
-    statusEl.textContent = '完成 · ' + new Date().toLocaleTimeString('zh-CN');
+    statusEl.textContent = failed.length
+      ? `完成但有 ${failed.length} 个档位失败 · ` + new Date().toLocaleTimeString('zh-CN')
+      : '完成 · ' + new Date().toLocaleTimeString('zh-CN');
   } catch (err) {
     errorEl.textContent = '运行失败：' + err.message;
     errorEl.hidden = false;
     statusEl.textContent = '失败';
   } finally {
     btn.disabled = false;
+    refreshBudget();
   }
 });
 </script>
